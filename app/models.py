@@ -1,8 +1,16 @@
-"""ORM 模型：设备与检修记录。"""
+"""ORM 模型：设备、检修记录、归并事件与检修迁出归属记录。"""
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Index, String, Text, Uuid, func
+from sqlalchemy import (
+    DateTime,
+    ForeignKey,
+    Index,
+    String,
+    Text,
+    Uuid,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -33,6 +41,19 @@ class Device(Base):
     merged_into_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("devices.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    # 被归并移除时所属的归并事件；为空说明是缺少归属记录的旧归并，拒绝纠错。
+    # use_alter：与 merge_events.kept_device_id 构成表间循环外键，
+    # 该约束在所有表建好后通过 ALTER TABLE 补充。
+    merge_event_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey(
+            "merge_events.id",
+            ondelete="SET NULL",
+            use_alter=True,
+            name="fk_devices_merge_event_id",
+        ),
         nullable=True,
     )
     created_at: Mapped[datetime] = mapped_column(
@@ -70,3 +91,75 @@ class Maintenance(Base):
     )
 
     device: Mapped[Device] = relationship(back_populates="maintenances")
+
+
+class MergeEvent(Base):
+    """一次归并操作：同序列号重号组合并到一台保留设备。"""
+
+    __tablename__ = "merge_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    serial_norm: Mapped[str] = mapped_column(String(128), nullable=False)
+    kept_device_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("devices.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    transfers: Mapped[list["MaintenanceTransfer"]] = relationship(
+        back_populates="merge_event", lazy="selectin"
+    )
+
+
+class MaintenanceTransfer(Base):
+    """归并时每条迁出检修的归属记录：检修从哪台设备迁出、迁到哪台保留设备。
+
+    纠错恢复设备时据此把该设备当时移出的检修原样迁回（检修 ID 保持不变）。
+    记录只追加、不修改，作为完整审计轨迹。
+    """
+
+    __tablename__ = "maintenance_transfers"
+    __table_args__ = (
+        Index("ix_maintenance_transfers_event", "merge_event_id"),
+        Index("ix_maintenance_transfers_source", "source_device_id"),
+        Index(
+            "ix_maintenance_transfers_maintenance",
+            "maintenance_id",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    merge_event_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("merge_events.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    maintenance_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("maintenances.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    # 迁出前检修原本归属的设备 ID（即被移除的设备）
+    source_device_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("devices.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    # 归并当时迁入的保留设备 ID
+    target_device_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("devices.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    merge_event: Mapped[MergeEvent] = relationship(back_populates="transfers")

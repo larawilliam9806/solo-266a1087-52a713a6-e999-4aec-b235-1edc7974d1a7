@@ -3,12 +3,18 @@ import hashlib
 import re
 from contextlib import contextmanager
 from typing import Iterable
+import uuid
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 # 序列号限英文字母和数字，至少一个字符
 SERIAL_PATTERN = re.compile(r"^[A-Za-z0-9]+$")
+
+# 单参数咨询锁的键空间切分：序列号锁与设备锁占用不同高字节区间，互不干扰
+# 序列号锁键 = 0x01 前缀 + 序列号哈希 7 字节；设备锁键 = 0x02 前缀 + UUID 7 字节
+ADVISORY_NS_SERIAL = 0x01
+ADVISORY_NS_DEVICE = 0x02
 
 
 def validate_serial(serial: str) -> str:
@@ -25,9 +31,21 @@ def normalize_serial(serial: str) -> str:
 def advisory_lock_key(serial_norm: str) -> int:
     """把归一化序列号稳定映射为 pg_advisory_lock 使用的有符号 64 位整数。"""
     digest = hashlib.blake2b(
-        serial_norm.encode("utf-8"), digest_size=8
+        serial_norm.encode("utf-8"), digest_size=7
     ).digest()
-    return int.from_bytes(digest, byteorder="big", signed=True)
+    value = (ADVISORY_NS_SERIAL << 56) | int.from_bytes(
+        digest, byteorder="big"
+    )
+    # 最高位为 1 时转成负数，匹配 bigint 有符号范围
+    return value - (1 << 64) if value >= (1 << 63) else value
+
+
+def device_lock_key(device_id: uuid.UUID) -> int:
+    """把设备 UUID 稳定映射为有符号 64 位整数（命名空间前缀 + 前 7 字节）。"""
+    value = (ADVISORY_NS_DEVICE << 56) | int.from_bytes(
+        device_id.bytes[:7], byteorder="big"
+    )
+    return value - (1 << 64) if value >= (1 << 63) else value
 
 
 @contextmanager
@@ -36,6 +54,16 @@ def serial_xact_lock(session: Session, serial_norm: str):
     session.execute(
         text("SELECT pg_advisory_xact_lock(:key)"),
         {"key": advisory_lock_key(serial_norm)},
+    )
+    yield
+
+
+@contextmanager
+def device_xact_lock(session: Session, device_id: uuid.UUID):
+    """设备级事务咨询锁：对同一设备的并发纠错串行化，只允许一笔成功。"""
+    session.execute(
+        text("SELECT pg_advisory_xact_lock(:key)"),
+        {"key": device_lock_key(device_id)},
     )
     yield
 

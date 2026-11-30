@@ -29,7 +29,8 @@ def _clean_tables():
             "DROP INDEX IF EXISTS ux_devices_serial_norm_active"
         )
         conn.exec_driver_sql(
-            "TRUNCATE TABLE maintenances, devices RESTART IDENTITY CASCADE"
+            "TRUNCATE TABLE maintenance_transfers, merge_events, "
+            "maintenances, devices RESTART IDENTITY CASCADE"
         )
     yield
 

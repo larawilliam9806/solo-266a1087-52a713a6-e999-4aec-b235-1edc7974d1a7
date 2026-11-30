@@ -154,3 +154,43 @@ def test_enable_is_idempotent_and_retriable(client):
     again = client.post("/api/v1/unique-constraint/enable")
     assert again.status_code == 200
     assert _index_info() == {"exists": True, "unique": True, "valid": True}
+
+
+def test_enable_does_not_leak_autocommit_into_pool(client):
+    """启用唯一索引借用的 autocommit 连接归还池时必须复位。
+
+    回归保护：曾因未复位 autocommit，导致复用该连接的请求运行在 autocommit
+    模式，事务级咨询锁在每条语句后立即释放，并发登记失去串行化而落库重号。
+    """
+    _create_device("Leak01")
+    r = client.post("/api/v1/unique-constraint/enable")
+    assert r.status_code == 200, r.text
+
+    # 从池中取连接：底层 psycopg 连接的 autocommit 必须为默认的 False
+    conn = engine.connect()
+    try:
+        raw = conn.connection.dbapi_connection
+        assert raw.autocommit is False
+    finally:
+        conn.close()
+
+    # 启用后立即并发登记同号，仍然只允许一笔成功（咨询锁正常互斥）
+    import threading
+
+    results: list[int] = []
+    barrier = threading.Barrier(12)
+
+    def worker():
+        barrier.wait()
+        results.append(
+            client.post("/api/v1/devices", json={"serial": "LeakRace"}).status_code
+        )
+
+    threads = [threading.Thread(target=worker) for _ in range(12)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert sorted(results).count(201) == 1
+    assert sorted(results).count(409) == 11

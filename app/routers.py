@@ -7,6 +7,8 @@ from sqlalchemy.orm import Session
 from app import services
 from app.database import get_db
 from app.schemas import (
+    CorrectionRequest,
+    CorrectionResult,
     DeviceCreate,
     DeviceDetail,
     DeviceOut,
@@ -69,6 +71,14 @@ def get_duplicates(db: Session = Depends(get_db)):
 @router.post("/merge", response_model=MergeResult)
 def merge_devices(payload: MergeRequest, db: Session = Depends(get_db)):
     return services.merge_devices(db, payload.serial, payload.keep_device_id)
+
+
+@router.post("/corrections", response_model=CorrectionResult)
+def correct_merge(payload: CorrectionRequest, db: Session = Depends(get_db)):
+    """纠正误归并：恢复被移除的设备（沿用原 ID）并迁回其当时移出的检修。"""
+    return services.correct_merge(
+        db, payload.removed_device_id, payload.new_serial
+    )
 
 
 # ---------------------------------------------------------------------------

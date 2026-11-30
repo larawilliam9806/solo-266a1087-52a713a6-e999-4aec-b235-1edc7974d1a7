@@ -57,3 +57,21 @@ class DuplicatesRemainingError(DomainError):
 class UniqueIndexBuildError(DomainError):
     code = "unique_index_build_failed"
     http_status = 409
+
+
+class CorrectionConflictError(DomainError):
+    """纠错冲突：设备状态不允许纠错，或核实后的新序列号与在役设备冲突。"""
+
+    code = "correction_conflict"
+    http_status = 409
+
+    def __init__(self, message: str, *, existing_device_id=None):
+        super().__init__(message)
+        self.existing_device_id = existing_device_id
+
+
+class MergeNotTrackedError(DomainError):
+    """设备来自缺少归属记录的旧归并，明确拒绝纠错。"""
+
+    code = "merge_not_tracked"
+    http_status = 409

@@ -73,3 +73,26 @@ class UniqueConstraintStatus(BaseModel):
     exists: bool
     is_valid: bool
     is_unique: bool
+
+
+class CorrectionRequest(BaseModel):
+    """运维纠错：恢复被误归并移除的设备并迁回其当时移出的检修。"""
+
+    # 被归并移除的设备 ID（恢复时沿用该 ID，不新建设备）
+    removed_device_id: uuid.UUID
+    # 核实后的新序列号（原始大小写；查重忽略大小写）
+    new_serial: str = Field(..., min_length=1, max_length=128)
+
+    @field_validator("new_serial")
+    @classmethod
+    def _check_serial(cls, value: str) -> str:
+        return validate_serial(value)
+
+
+class CorrectionResult(BaseModel):
+    restored_device_id: uuid.UUID
+    serial: str
+    serial_norm: str
+    status: str
+    moved_back_maintenance_ids: list[uuid.UUID]
+    moved_back_count: int

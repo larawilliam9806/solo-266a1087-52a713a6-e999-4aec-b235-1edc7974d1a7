@@ -8,10 +8,12 @@ from sqlalchemy.orm import Session
 
 from app.config import UNIQUE_INDEX_NAME
 from app.exceptions import (
+    CorrectionConflictError,
     DeviceNotFoundError,
     DeviceRemovedError,
     DuplicatesRemainingError,
     InvalidSerialError,
+    MergeNotTrackedError,
     NoDuplicatesError,
     SerialConflictError,
     UniqueIndexBuildError,
@@ -21,8 +23,15 @@ from app.models import (
     STATUS_REMOVED,
     Device,
     Maintenance,
+    MaintenanceTransfer,
+    MergeEvent,
 )
-from app.serials import normalize_serial, serial_xact_lock, validate_serial
+from app.serials import (
+    device_xact_lock,
+    normalize_serial,
+    serial_xact_lock,
+    validate_serial,
+)
 
 
 def get_device_or_404(session: Session, device_id: uuid.UUID) -> Device:
@@ -176,9 +185,10 @@ def merge_devices(
     步骤在单个事务内完成，任一步失败整组回滚、保持原状：
       1. 锁住该序列号；
       2. 找到同组在役设备，校验保留 ID 属于该组且组内至少两条；
-      3. 其余设备的检修记录全部改挂到保留 ID；
-      4. 其余设备标记为 removed；
-      5. 提交。
+      3. 建立归并事件，记录每条迁出检修原来的设备 ID（归属审计）；
+      4. 其余设备的检修记录全部改挂到保留 ID；
+      5. 其余设备标记为 removed 并指向归并事件；
+      6. 提交。
     """
     try:
         validate_serial(raw_serial)
@@ -209,6 +219,32 @@ def merge_devices(
 
             remove_ids = [d.id for d in devices if d.id != keep_device_id]
 
+            # 归并事件：纠错时据此校验是否为可追溯的归并
+            event = MergeEvent(
+                serial_norm=norm,
+                kept_device_id=keep.id,
+            )
+            session.add(event)
+            session.flush()
+
+            # 逐条记录迁出检修原来的设备 ID，作为纠错迁回的唯一依据
+            moving = list(
+                session.scalars(
+                    select(Maintenance).where(
+                        Maintenance.device_id.in_(remove_ids)
+                    )
+                )
+            )
+            for record in moving:
+                session.add(
+                    MaintenanceTransfer(
+                        merge_event_id=event.id,
+                        maintenance_id=record.id,
+                        source_device_id=record.device_id,
+                        target_device_id=keep.id,
+                    )
+                )
+
             migrated = session.execute(
                 Maintenance.__table__.update()
                 .where(Maintenance.device_id.in_(remove_ids))
@@ -219,6 +255,7 @@ def merge_devices(
                 if device.id != keep.id:
                     device.status = STATUS_REMOVED
                     device.merged_into_id = keep.id
+                    device.merge_event_id = event.id
 
             session.flush()
             session.commit()
@@ -232,6 +269,135 @@ def merge_devices(
         raise
     except Exception:
         # 归并失败整组保持原状
+        session.rollback()
+        raise
+
+
+# ---------------------------------------------------------------------------
+# 纠错：恢复被误归并移除的设备
+# ---------------------------------------------------------------------------
+def correct_merge(
+    session: Session,
+    removed_device_id: uuid.UUID,
+    raw_new_serial: str,
+) -> dict:
+    """运维纠正误归并：恢复被移除的设备，并迁回其当时移出的检修。
+
+    规则：
+      - 恢复沿用原设备 ID，仅把状态改回 active 并写入核实后的新序列号；
+      - 仅迁回归并归属记录（maintenance_transfers）中该设备当时移出的检修，
+        检修 ID 保持不变；归并后给保留设备补录的检修不受影响；
+      - 缺少归属记录的旧归并（merge_event_id 为空）明确拒绝；
+      - 同一设备的并发纠错、纠错与同序列号新登记争用，均靠咨询锁串行化，
+        只允许一笔成功，另一笔报 409；库级唯一索引始终兜底；
+      - 设备恢复与检修迁回在同一事务内提交，任一步失败整体回滚，
+        保持原归并结果。
+    """
+    try:
+        validate_serial(raw_new_serial)
+    except ValueError as exc:
+        raise InvalidSerialError(str(exc)) from exc
+
+    new_norm = normalize_serial(raw_new_serial)
+
+    try:
+        # 固定加锁顺序：先设备锁（串行化同设备并发纠错），
+        # 再序列号锁（与新登记/其他纠错争用同一序列号互斥），避免死锁。
+        with device_xact_lock(session, removed_device_id):
+            device = session.get(Device, removed_device_id, with_for_update=True)
+            if device is None:
+                raise DeviceNotFoundError(
+                    f"设备 {removed_device_id} 不存在"
+                )
+            if device.status == STATUS_ACTIVE:
+                raise CorrectionConflictError(
+                    f"设备 {removed_device_id} 当前在役，无需纠错恢复"
+                )
+            if device.merge_event_id is None:
+                # 旧归并没有归属记录，无法确定应迁回哪些检修，明确拒绝
+                raise MergeNotTrackedError(
+                    f"设备 {removed_device_id} 来自缺少归属记录的旧归并，"
+                    "无法纠错：没有归并事件与检修迁出记录"
+                )
+
+            with serial_xact_lock(session, new_norm):
+                # 忽略大小写查重：与新登记共用同一把序列号锁
+                existing = session.scalar(
+                    select(Device).where(
+                        Device.serial_norm == new_norm,
+                        Device.status == STATUS_ACTIVE,
+                    )
+                )
+                if existing is not None:
+                    raise CorrectionConflictError(
+                        f"核实后的序列号已被在役设备占用（忽略大小写）："
+                        f"{existing.serial}",
+                        existing_device_id=existing.id,
+                    )
+
+                # 该设备在本次归并中迁出的检修：只迁回这些，保留检修 ID
+                transfers = list(
+                    session.scalars(
+                        select(MaintenanceTransfer)
+                        .where(
+                            MaintenanceTransfer.merge_event_id
+                            == device.merge_event_id,
+                            MaintenanceTransfer.source_device_id == device.id,
+                        )
+                        .order_by(
+                            MaintenanceTransfer.created_at,
+                            MaintenanceTransfer.id,
+                        )
+                    )
+                )
+                maintenance_ids = [t.maintenance_id for t in transfers]
+
+                if maintenance_ids:
+                    session.execute(
+                        Maintenance.__table__.update()
+                        .where(Maintenance.id.in_(maintenance_ids))
+                        .values(device_id=device.id)
+                    )
+
+                # 恢复设备：沿用原 ID，写入核实后的序列号，解除归并指针
+                device.serial = raw_new_serial
+                device.serial_norm = new_norm
+                device.status = STATUS_ACTIVE
+                device.merged_into_id = None
+                device.merge_event_id = None
+
+                try:
+                    session.flush()
+                except IntegrityError as exc:
+                    # 库级部分唯一索引兜底：同序列号（忽略大小写）在役冲突
+                    if isinstance(exc.orig, UniqueViolation):
+                        session.rollback()
+                        raise CorrectionConflictError(
+                            "核实后的序列号与在役设备冲突"
+                            "（数据库唯一约束拦截）"
+                        ) from exc
+                    raise
+
+                session.commit()
+                session.refresh(device)
+                return {
+                    "restored_device_id": device.id,
+                    "serial": device.serial,
+                    "serial_norm": device.serial_norm,
+                    "status": device.status,
+                    "moved_back_maintenance_ids": maintenance_ids,
+                    "moved_back_count": len(maintenance_ids),
+                }
+    except (
+        DeviceNotFoundError,
+        CorrectionConflictError,
+        MergeNotTrackedError,
+        InvalidSerialError,
+    ):
+        session.rollback()
+        raise
+    except Exception:
+        # 任何失败都保持原归并结果
         session.rollback()
         raise
 
@@ -303,6 +469,10 @@ def enable_unique_constraint(session: Session) -> dict:
     # CONCURRENTLY 不能在事务块内执行，使用独立的 autocommit 连接
     connection = session.bind.connect()
     raw_conn = connection.connection.dbapi_connection
+    # 记录原始 autocommit 状态，归还连接前必须复位：否则该连接回到池中后，
+    # 复用它的请求会一直运行在 autocommit 模式，事务级咨询锁在每条语句后
+    # 立即释放，并发登记/纠错将失去串行化保证（可能落库重号）。
+    original_autocommit = raw_conn.autocommit
     raw_conn.autocommit = True
     try:
         # 兜底：避免长事务导致 CONCURRENTLY 无限等待；失败后可重试
@@ -322,12 +492,18 @@ def enable_unique_constraint(session: Session) -> dict:
             )
         )
     except Exception as exc:  # 建索引失败（例如启用期间产生了新重号）
-        connection.close()
         raise UniqueIndexBuildError(
             f"唯一索引创建失败，可在清理重号后重试：{exc}"
         ) from exc
     finally:
+        # 复位会话级参数与 autocommit，避免污染连接池中后续复用该连接的请求
         if not connection.closed:
+            try:
+                connection.execute(text("RESET lock_timeout"))
+                connection.execute(text("RESET statement_timeout"))
+            except Exception:
+                pass
+            raw_conn.autocommit = original_autocommit
             connection.close()
 
     new_status = get_unique_index_status(session)
